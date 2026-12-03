@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 
 	"github.com/geoo115/E-commerceMicroservices/api-gateway/internal/handler"
@@ -18,6 +19,7 @@ import (
 	"github.com/geoo115/E-commerceMicroservices/pkg/config"
 	"github.com/geoo115/E-commerceMicroservices/pkg/grpcx"
 	"github.com/geoo115/E-commerceMicroservices/pkg/logger"
+	"github.com/geoo115/E-commerceMicroservices/pkg/tracing"
 	authv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/auth/v1"
 	cartv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/cart/v1"
 	inventoryv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/inventory/v1"
@@ -41,6 +43,9 @@ func main() {
 func run(log *slog.Logger, httpAddr string) error {
 	ctx, stop := app.SignalContext()
 	defer stop()
+
+	shutdownTracing := tracing.Init(ctx, "api-gateway", log)
+	defer shutdownTracing(ctx)
 
 	// grpc.NewClient connects lazily, so the gateway starts even if a backend is still booting.
 	var conns []*grpc.ClientConn
@@ -74,9 +79,20 @@ func run(log *slog.Logger, httpAddr string) error {
 	}
 
 	gin.SetMode(gin.ReleaseMode)
+	router := handler.NewRouter(handler.New(clients, log), log)
+	tracedHandler := otelhttp.NewHandler(
+		router,
+		"api-gateway",
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return r.URL.Path != "/healthz" && r.URL.Path != "/metrics"
+		}),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+	)
 	srv := &http.Server{
 		Addr:              httpAddr,
-		Handler:           handler.NewRouter(handler.New(clients, log), log),
+		Handler:           tracedHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

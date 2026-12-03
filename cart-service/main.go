@@ -16,6 +16,7 @@ import (
 	"github.com/geoo115/E-commerceMicroservices/pkg/logger"
 	"github.com/geoo115/E-commerceMicroservices/pkg/metrics"
 	cartv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/cart/v1"
+	"github.com/geoo115/E-commerceMicroservices/pkg/tracing"
 )
 
 func main() {
@@ -32,6 +33,9 @@ func main() {
 func run(log *slog.Logger, grpcAddr string) error {
 	ctx, stop := app.SignalContext()
 	defer stop()
+
+	shutdownTracing := tracing.Init(ctx, "cart-service", log)
+	defer shutdownTracing(ctx)
 
 	startupCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()

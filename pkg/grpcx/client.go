@@ -3,18 +3,33 @@ package grpcx
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/stats"
 )
 
-// Dial creates a lazily-connecting client connection to target. Connections
-// are long-lived and multiplexed (HTTP/2), so create one per dependency at
-// startup and share it.
+func skipHealthCheck(info *stats.RPCTagInfo) bool {
+	return info.FullMethodName != healthpb.Health_Check_FullMethodName
+}
+
+// Dial creates a lazily-connecting client connection to target using client-side
+// round-robin load balancing over DNS (for Kubernetes Headless Services) and
+// OpenTelemetry trace propagation.
 func Dial(target string) (*grpc.ClientConn, error) {
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if !strings.Contains(target, "://") {
+		target = "dns:///" + target
+	}
+	conn, err := grpc.NewClient(
+		target,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithFilter(skipHealthCheck))),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", target, err)
 	}

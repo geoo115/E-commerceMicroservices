@@ -14,10 +14,13 @@ import (
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 )
@@ -30,7 +33,7 @@ type Server struct {
 	log     *slog.Logger
 }
 
-// NewServer returns a server with recovery, logging and metrics interceptors.
+// NewServer returns a server with recovery, logging, metrics and OpenTelemetry tracing.
 func NewServer(log *slog.Logger) *Server {
 	metrics := grpcprom.NewServerMetrics(grpcprom.WithServerHandlingTimeHistogram())
 	prometheus.MustRegister(metrics)
@@ -40,11 +43,18 @@ func NewServer(log *slog.Logger) *Server {
 		return status.Error(codes.Internal, "internal error")
 	})
 
-	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(
-		metrics.UnaryServerInterceptor(),
-		loggingInterceptor(log),
-		recovery.UnaryServerInterceptor(recoverer),
-	))
+	srv := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithFilter(skipHealthCheck))),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      30 * time.Second,
+			MaxConnectionAgeGrace: 5 * time.Second,
+		}),
+		grpc.ChainUnaryInterceptor(
+			metrics.UnaryServerInterceptor(),
+			loggingInterceptor(log),
+			recovery.UnaryServerInterceptor(recoverer),
+		),
+	)
 
 	h := health.NewServer()
 	healthpb.RegisterHealthServer(srv, h)
@@ -104,8 +114,13 @@ func loggingInterceptor(log *slog.Logger) grpc.UnaryServerInterceptor {
 		if info.FullMethod == healthpb.Health_Check_FullMethodName {
 			level = slog.LevelDebug
 		}
+		traceID := ""
+		if sc := trace.SpanContextFromContext(ctx); sc.HasTraceID() {
+			traceID = sc.TraceID().String()
+		}
 		log.Log(ctx, level, "rpc", "method", info.FullMethod, "code", code.String(),
-			"duration_ms", time.Since(start).Milliseconds(), "request_id", RequestID(ctx), "error", errString(err))
+			"duration_ms", time.Since(start).Milliseconds(), "request_id", RequestID(ctx),
+			"trace_id", traceID, "error", errString(err))
 		return resp, err
 	}
 }
