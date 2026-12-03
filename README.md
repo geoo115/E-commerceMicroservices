@@ -28,16 +28,27 @@ not trusting anything the client sends.
 - **The server decides prices and amounts.** Order prices come from the
   catalog, payments charge the order total, and a partial unique index
   prevents double charging.
+- **Production resilience & caching.** Redis-backed `Idempotency-Key` middleware
+  (`SET NX` + 24h replay) on orders and payments, a 3-state `CircuitBreaker`
+  (`Closed → Open → Half-Open`), multi-replica atomic Redis Lua auth rate limiting,
+  and `singleflight` + raw SQL (`LEFT JOIN` + `COUNT(*) OVER()`) caching on hot
+  catalog reads.
 - **Security basics.** JWT authentication, admin role checks, ownership checks
   on every user resource, rate-limited auth endpoints, bcrypt, random
   verification codes with attempt limits, and no internal error details in
   responses.
-- **Observability.** JSON logs with a request ID that follows each request
-  across services, Prometheus metrics for HTTP, gRPC and events, and a
-  pre-built Grafana dashboard.
-- **Tested at three levels.** Unit tests, integration tests against PostgreSQL,
-  and an end-to-end smoke test (42 checks) that runs against the full Docker
-  stack in CI.
+- **Observability & profiling.** JSON `slog` logs correlated with `request_id`
+  and `trace_id`, OpenTelemetry OTLP gRPC tracing (`otelhttp` + `otelgrpc`),
+  Prometheus metrics for HTTP, gRPC, circuit breaker, and events, internal-only
+  `/debug/pprof/*` on `:9100`, and a pre-built Grafana dashboard.
+- **Kubernetes-ready gRPC & benchmarks.** Client-side `dns:///` + `round_robin`
+  gRPC load balancing with `MaxConnectionAge` for headless services. Verified on
+  a 4-node Kubernetes cluster at **`12,204 req/s`** (`p95 = 8.50 ms`, `0.00%`
+  errors) with **`13.8×`** `pprof` CPU reduction on `ListProducts` and **3s**
+  PostgreSQL HA failover ([full benchmark report](docs/benchmarks/k8s-load-test.md)).
+- **Tested at three levels.** Unit tests (`go test -race`), integration tests
+  against PostgreSQL, and an end-to-end smoke test (42 checks) that runs against
+  the full Docker stack in CI.
 
 ## Architecture
 
@@ -215,12 +226,13 @@ for each service is in [`docker-compose.yml`](docker-compose.yml).
 |---|---|---|
 | `GRPC_ADDR` / `HTTP_ADDR` | services / gateway | `:5005x` / `:8080` |
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_NAME` | services with a database | `localhost`, `5432`, `postgres`, `postgres`, service name |
-| `REDIS_ADDR` | auth, product, cart | `localhost:6379` |
+| `REDIS_ADDR` | gateway, auth, product, cart | `localhost:6379` |
 | `KAFKA_BROKERS` | services that publish or consume events | `localhost:9092` |
 | `<NAME>_SERVICE_ADDR` | gateway, order, payment | `localhost:<port>` |
 | `JWT_SECRET` (required, ≥ 32 bytes), `JWT_TTL` | auth | –, `24h` |
 | `ADMIN_USERNAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | auth (seeds the admin account) | – |
 | `METRICS_ADDR`, `LOG_LEVEL` | all | `:9100`, `info` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | all (optional OpenTelemetry OTLP gRPC collector) | *(disabled if unset)* |
 
 To run a service on the host, start the infrastructure with
 `docker compose up -d postgres redis kafka` and point the service at the
@@ -242,28 +254,32 @@ KAFKA_BROKERS=localhost:9094 GRPC_ADDR=:50053 go run ./order-service
 | [`TestSaga_OrderLifecycle`](order-service/internal/order/service_test.go) | State machine, duplicate events and stale events |
 | [`TestRelay_KeepsRowsWhenBrokerIsDown`](pkg/events/events_test.go) | The outbox does not lose events while Kafka is down |
 | [`TestGRPCErrorMapping`](api-gateway/internal/handler/handler_test.go) | gRPC codes become HTTP statuses without leaking internals |
+| [`TestIdempotencyReplaysCachedResponse`](api-gateway/internal/middleware/resilience_test.go) | Retried `POST` with the same `Idempotency-Key` replays once; `5xx` releases the lock |
+| [`TestCircuitBreakerTransitions`](api-gateway/internal/middleware/resilience_test.go) | `Closed → Open (503 fail-fast) → Half-Open (single probe) → Closed` |
 | [`scripts/smoke-test.sh`](scripts/smoke-test.sh) | The whole flow end to end, including the authorization rules |
 
 ## Project layout
 
 ```
 api/proto/            gRPC contracts (buf, versioned packages)
-api-gateway/          REST gateway: handlers, middleware
+api-gateway/          REST gateway: handlers, middleware (idempotency, circuit breaker, Redis rate limit)
 <name>-service/       main.go (wiring) + internal/<name> (business logic and tests)
-pkg/                  shared code: config, logger, database, cache, grpcx, events (outbox,
-                      consumers, inbox), paging, pb (generated code)
+pkg/                  shared code: config, logger, database, cache, grpcx, tracing, metrics/pprof,
+                      events (outbox, consumers, inbox), paging, pb (generated code)
 deploy/               Postgres init script, Prometheus config, Grafana provisioning
 scripts/              end-to-end smoke test
-docs/                 architecture and design decisions
+docs/                 architecture, design decisions, and Kubernetes benchmarks
 ```
 
-## Design decisions and limitations
+## Design decisions, benchmarks and limitations
 
-[`docs/architecture.md`](docs/architecture.md) explains the saga, the
-delivery guarantees, the concurrency control and the trade-offs behind them.
-It also lists what is deliberately out of scope: real email and payment
-providers, refunds, distributed tracing, versioned SQL migrations,
-Kubernetes manifests, and more.
+- [`docs/architecture.md`](docs/architecture.md) explains the saga, delivery
+  guarantees, concurrency control, and what remains intentionally stubbed (real
+  email/payment providers and refunds).
+- [`docs/benchmarks/k8s-load-test.md`](docs/benchmarks/k8s-load-test.md) documents
+  measured Kubernetes `k6` load tests (`3,772 → 12,204 req/s`), `pprof` hot-path
+  optimization (`13.8×` less CPU on `ListProducts`), 10M-row PostgreSQL index &
+  keyset benchmarks (`2,568×`–`5,570×`), and 3-second HA failover verification.
 
 ## License
 
