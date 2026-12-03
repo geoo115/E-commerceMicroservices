@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cart-service
+  namespace: ecommerce
+  labels:
+    app: cart-service
+    tier: backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cart-service
+  template:
+    metadata:
+      labels:
+        app: cart-service
+        tier: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: cart-service
+      containers:
+        - name: cart-service
+          image: localhost:5001/ecommerce/cart-service:5e00776
+          ports:
+            - name: grpc
+              containerPort: 50054
+            - name: metrics
+              containerPort: 9100
+          envFrom:
+            - configMapRef: { name: ecommerce-config }
+            - secretRef:    { name: ecommerce-secrets }
+          env:
+            - name: GRPC_ADDR
+              value: ":50054"
+            - name: DATABASE_NAME
+              value: "carts"
+            - name: DATABASE_USER
+              value: "cart_svc"
+            - name: DATABASE_PASSWORD
+              value: "cart_svc"
+            - name: GOMEMLIMIT
+              value: "220MiB"
+          resources:
+            requests: { cpu: "50m", memory: "64Mi" }
+            limits:   { cpu: "500m", memory: "256Mi" }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            exec: { command: ["/app", "healthcheck"] }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec: { command: ["/app", "healthcheck"] }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart-service
+  namespace: ecommerce
+  labels:
+    app: cart-service
+spec:
+  selector:
+    app: cart-service
+  ports:
+    - name: grpc
+      port: 50054
+      targetPort: 50054
+    - name: metrics
+      port: 9100
+      targetPort: 9100

@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-db-migrations-v1
+  namespace: ecommerce
+data:
+  001_orders_perf_index.sql: |
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_user_created_cov
+      ON orders (user_id, created_at DESC)
+      INCLUDE (status, total_cents);
+    INSERT INTO schema_migrations (version) VALUES ('001_orders_perf_index')
+      ON CONFLICT (version) DO NOTHING;
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: order-db-migrate-v1
+  namespace: ecommerce
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: postgres:16-alpine
+          env:
+            - name: PGHOST
+              value: pg-ecommerce-rw
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: order_svc
+            - name: PGDATABASE
+              value: orders
+            - name: PGSSLMODE
+              value: require
+            # Replace with valueFrom.secretKeyRef in production environments.
+            - name: PGPASSWORD
+              value: order_svc
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              psql -v ON_ERROR_STOP=1 -f /migrations/001_orders_perf_index.sql
+              psql -c "SELECT * FROM schema_migrations;"
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: migrations
+          configMap:
+            name: order-db-migrations-v1

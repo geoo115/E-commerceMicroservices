@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecommerce-config
+  namespace: ecommerce
+data:
+  LOG_LEVEL: "info"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "tempo.observability.svc.cluster.local:4317"
+  OTEL_TRACES_SAMPLER_ARG: "0.1"
+  DATABASE_HOST: "pg-ecommerce-rw"
+  DATABASE_PORT: "5432"
+  DATABASE_SSLMODE: "require"
+  DATABASE_MAX_OPEN_CONNS: "25"
+  DATABASE_MAX_IDLE_CONNS: "10"
+  REDIS_ADDR: "redis:6379"
+  KAFKA_BROKERS: "kafka:9092"
+  METRICS_ADDR: ":9100"
+  JWT_TTL: "24h"
+  ADMIN_USERNAME: "admin"
+  ADMIN_EMAIL: "admin@example.com"
+  AUTH_SERVICE_ADDR: "auth-service:50051"
+  PRODUCT_SERVICE_ADDR: "product-service:50052"
+  ORDER_SERVICE_ADDR: "order-service:50053"
+  CART_SERVICE_ADDR: "cart-service:50054"
+  PAYMENT_SERVICE_ADDR: "payment-service:50055"
+  REVIEW_SERVICE_ADDR: "review-service:50056"
+  INVENTORY_SERVICE_ADDR: "inventory-service:50057"
+---
+# Example secret template for local/lab clusters.
+# Replace with ExternalSecrets or SealedSecrets in production environments.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ecommerce-secrets
+  namespace: ecommerce
+type: Opaque
+stringData:
+  JWT_SECRET: "CHANGE_ME_AT_LEAST_32_BYTES_JWT_SECRET"
+  ADMIN_PASSWORD: "admin-password-change-me"

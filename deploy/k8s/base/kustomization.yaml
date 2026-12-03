@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ecommerce
+resources:
+  - config.yaml
+  - auth-service.yaml
+  - product-service.yaml
+  - inventory-service.yaml
+  - order-service.yaml
+  - payment-service.yaml
+  - cart-service.yaml
+  - review-service.yaml
+  - api-gateway.yaml

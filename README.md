@@ -233,6 +233,7 @@ for each service is in [`docker-compose.yml`](docker-compose.yml).
 | `ADMIN_USERNAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | auth (seeds the admin account) | – |
 | `METRICS_ADDR`, `LOG_LEVEL` | all | `:9100`, `info` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | all (optional OpenTelemetry OTLP gRPC collector) | *(disabled if unset)* |
+| `OTEL_TRACES_SAMPLER_ARG` | all (optional head-based trace sampling ratio `0.0–1.0`) | `1.0` |
 
 To run a service on the host, start the infrastructure with
 `docker compose up -d postgres redis kafka` and point the service at the
@@ -266,9 +267,18 @@ api-gateway/          REST gateway: handlers, middleware (idempotency, circuit b
 <name>-service/       main.go (wiring) + internal/<name> (business logic and tests)
 pkg/                  shared code: config, logger, database, cache, grpcx, tracing, metrics/pprof,
                       events (outbox, consumers, inbox), paging, pb (generated code)
-deploy/               Postgres init script, Prometheus config, Grafana provisioning
+deploy/               Postgres init script, Prometheus/Grafana config, and Kubernetes Kustomize manifests (`deploy/k8s/`)
 scripts/              end-to-end smoke test
 docs/                 architecture, design decisions, and Kubernetes benchmarks
+```
+
+### Kubernetes & GitOps deployment
+
+Production-oriented Kustomize manifests (Headless gRPC Services, non-root Distroless security contexts, `api-gateway` HPA, and versioned `batch/v1` SQL migration Job) live in [`deploy/k8s/`](deploy/k8s/README.md):
+
+```bash
+kubectl apply -k deploy/k8s/overlays/prod
+kubectl apply -f deploy/k8s/migrations/order-db-migrate-job.yaml
 ```
 
 ## Design decisions, benchmarks and limitations
