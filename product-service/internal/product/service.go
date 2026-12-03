@@ -3,6 +3,7 @@ package product
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -22,7 +24,10 @@ import (
 	productv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/product/v1"
 )
 
-const productCacheTTL = 5 * time.Minute
+const (
+	productCacheTTL     = 5 * time.Minute
+	productListCacheTTL = 15 * time.Second
+)
 
 // Service implements productv1.ProductServiceServer.
 type Service struct {
@@ -31,6 +36,7 @@ type Service struct {
 	db    *gorm.DB
 	cache cache.Cache
 	log   *slog.Logger
+	sf    singleflight.Group
 }
 
 // NewService returns a product Service.
@@ -39,6 +45,17 @@ func NewService(db *gorm.DB, c cache.Cache, log *slog.Logger) *Service {
 }
 
 func productKey(id uint64) string { return "product:" + strconv.FormatUint(id, 10) }
+
+func listProductsKey(catID uint64, page, limit int) string {
+	return fmt.Sprintf("products:list:c%d:p%d:s%d", catID, page, limit)
+}
+
+func (s *Service) invalidateListCache(ctx context.Context) {
+	s.cache.Delete(ctx,
+		listProductsKey(0, 0, 20),
+		listProductsKey(0, 1, 20),
+	)
+}
 
 // CreateCategory adds a category.
 func (s *Service) CreateCategory(ctx context.Context, req *productv1.CreateCategoryRequest) (*productv1.CreateCategoryResponse, error) {
@@ -107,10 +124,12 @@ func (s *Service) CreateProduct(ctx context.Context, req *productv1.CreateProduc
 	if err != nil {
 		return nil, grpcx.Internal(ctx, s.log, "create product", err)
 	}
+	s.invalidateListCache(ctx)
 	return &productv1.CreateProductResponse{Product: productToProto(p)}, nil
 }
 
-// GetProduct returns a product, served from Redis when cached (cache-aside).
+// GetProduct returns a product, served from Redis when cached (cache-aside),
+// using singleflight on cache misses to prevent Cache Stampedes.
 func (s *Service) GetProduct(ctx context.Context, req *productv1.GetProductRequest) (*productv1.GetProductResponse, error) {
 	key := productKey(req.GetId())
 	if b, ok := s.cache.Get(ctx, key); ok {
@@ -120,20 +139,25 @@ func (s *Service) GetProduct(ctx context.Context, req *productv1.GetProductReque
 		}
 	}
 
-	var p Product
-	err := s.db.WithContext(ctx).Preload("Category").First(&p, req.GetId()).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, status.Error(codes.NotFound, "product not found")
-	}
+	v, err, _ := s.sf.Do(key, func() (any, error) {
+		var p Product
+		err := s.db.WithContext(ctx).Preload("Category").First(&p, req.GetId()).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, status.Error(codes.NotFound, "product not found")
+		}
+		if err != nil {
+			return nil, grpcx.Internal(ctx, s.log, "get product", err)
+		}
+		out := productToProto(p)
+		if b, err := proto.Marshal(out); err == nil {
+			s.cache.Set(ctx, key, b, productCacheTTL)
+		}
+		return out, nil
+	})
 	if err != nil {
-		return nil, grpcx.Internal(ctx, s.log, "get product", err)
+		return nil, err
 	}
-
-	out := productToProto(p)
-	if b, err := proto.Marshal(out); err == nil {
-		s.cache.Set(ctx, key, b, productCacheTTL)
-	}
-	return &productv1.GetProductResponse{Product: out}, nil
+	return &productv1.GetProductResponse{Product: v.(*productv1.Product)}, nil
 }
 
 // BatchGetProducts returns the requested products, failing if any is missing.
@@ -170,31 +194,107 @@ func (s *Service) BatchGetProducts(ctx context.Context, req *productv1.BatchGetP
 }
 
 // ListProducts returns a page of products, optionally filtered by name and category.
+// Uses a single raw SQL LEFT JOIN + COUNT(*) OVER() query (avoiding GORM's 3-query
+// Count+Find+Preload reflection overhead) with Redis cache + singleflight for hot pages.
 func (s *Service) ListProducts(ctx context.Context, req *productv1.ListProductsRequest) (*productv1.ListProductsResponse, error) {
-	q := s.db.WithContext(ctx).Model(&Product{})
-	if query := strings.TrimSpace(req.GetQuery()); query != "" {
-		q = q.Where("name ILIKE ?", "%"+escapeLike(query)+"%")
-	}
-	if req.GetCategoryId() != 0 {
-		q = q.Where("category_id = ?", req.GetCategoryId())
-	}
-
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
-		return nil, grpcx.Internal(ctx, s.log, "count products", err)
-	}
-
+	query := strings.TrimSpace(req.GetQuery())
+	catID := req.GetCategoryId()
 	limit, offset := paging.Normalize(req.GetPage(), req.GetPageSize())
-	var products []Product
-	if err := q.Preload("Category").Order("id").Limit(limit).Offset(offset).Find(&products).Error; err != nil {
-		return nil, grpcx.Internal(ctx, s.log, "list products", err)
+
+	cacheable := query == ""
+	cacheKey := listProductsKey(catID, int(req.GetPage()), limit)
+	if cacheable {
+		if b, ok := s.cache.Get(ctx, cacheKey); ok {
+			var cached productv1.ListProductsResponse
+			if proto.Unmarshal(b, &cached) == nil {
+				return &cached, nil
+			}
+		}
 	}
 
-	out := make([]*productv1.Product, len(products))
-	for i, p := range products {
-		out[i] = productToProto(p)
+	sfKey := cacheKey
+	if !cacheable {
+		sfKey = fmt.Sprintf("search:%s:c%d:p%d:s%d", query, catID, req.GetPage(), limit)
 	}
-	return &productv1.ListProductsResponse{Products: out, Total: total}, nil
+
+	v, err, _ := s.sf.Do(sfKey, func() (any, error) {
+		sqlDB, err := s.db.DB()
+		if err != nil {
+			return nil, grpcx.Internal(ctx, s.log, "sql db handle", err)
+		}
+
+		var where []string
+		var args []any
+		where = append(where, "p.deleted_at IS NULL")
+		if query != "" {
+			args = append(args, "%"+escapeLike(query)+"%")
+			where = append(where, fmt.Sprintf("p.name ILIKE $%d", len(args)))
+		}
+		if catID != 0 {
+			args = append(args, catID)
+			where = append(where, fmt.Sprintf("p.category_id = $%d", len(args)))
+		}
+		args = append(args, limit, offset)
+		rawSQL := fmt.Sprintf(`
+			SELECT p.id, p.name, p.description, p.price_cents,
+			       p.category_id, COALESCE(c.name, ''),
+			       p.rating_count, p.rating_sum,
+			       COUNT(*) OVER() AS total_count
+			FROM products p
+			LEFT JOIN categories c ON c.id = p.category_id
+			WHERE %s
+			ORDER BY p.id
+			LIMIT $%d OFFSET $%d
+		`, strings.Join(where, " AND "), len(args)-1, len(args))
+
+		rows, err := sqlDB.QueryContext(ctx, rawSQL, args...)
+		if err != nil {
+			return nil, grpcx.Internal(ctx, s.log, "list products", err)
+		}
+		defer rows.Close()
+
+		out := make([]*productv1.Product, 0, limit)
+		var total int64
+		for rows.Next() {
+			var (
+				p       Product
+				catName sql.NullString
+			)
+			if err := rows.Scan(
+				&p.ID, &p.Name, &p.Description, &p.PriceCents,
+				&p.CategoryID, &catName,
+				&p.RatingCount, &p.RatingSum,
+				&total,
+			); err != nil {
+				return nil, grpcx.Internal(ctx, s.log, "scan product", err)
+			}
+			p.Category = Category{ID: p.CategoryID, Name: catName.String}
+			out = append(out, productToProto(p))
+		}
+		if err := rows.Err(); err != nil {
+			return nil, grpcx.Internal(ctx, s.log, "iterate products", err)
+		}
+
+		// When offset > 0 yields 0 rows, fall back to a fast COUNT(*) if needed.
+		if len(out) == 0 && offset > 0 {
+			countSQL := fmt.Sprintf("SELECT COUNT(*) FROM products p WHERE %s", strings.Join(where, " AND "))
+			if err := sqlDB.QueryRowContext(ctx, countSQL, args[:len(args)-2]...).Scan(&total); err != nil {
+				return nil, grpcx.Internal(ctx, s.log, "count products", err)
+			}
+		}
+
+		resp := &productv1.ListProductsResponse{Products: out, Total: total}
+		if cacheable {
+			if b, err := proto.Marshal(resp); err == nil {
+				s.cache.Set(ctx, cacheKey, b, productListCacheTTL)
+			}
+		}
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*productv1.ListProductsResponse), nil
 }
 
 // UpdateProduct replaces a product's editable fields.
@@ -225,6 +325,7 @@ func (s *Service) UpdateProduct(ctx context.Context, req *productv1.UpdateProduc
 	}
 
 	s.cache.Delete(ctx, productKey(p.ID))
+	s.invalidateListCache(ctx)
 	return &productv1.UpdateProductResponse{Product: productToProto(p)}, nil
 }
 
@@ -238,6 +339,7 @@ func (s *Service) DeleteProduct(ctx context.Context, req *productv1.DeleteProduc
 		return nil, status.Error(codes.NotFound, "product not found")
 	}
 	s.cache.Delete(ctx, productKey(req.GetId()))
+	s.invalidateListCache(ctx)
 	return &productv1.DeleteProductResponse{}, nil
 }
 
@@ -273,6 +375,7 @@ func (s *Service) HandleReviewEvent(ctx context.Context, ev events.Event) error 
 		return err
 	}
 	s.cache.Delete(ctx, productKey(data.ProductID))
+	s.invalidateListCache(ctx)
 	return nil
 }
 
