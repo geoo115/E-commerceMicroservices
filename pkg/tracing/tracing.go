@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 )
 
 // Init sets up the global OpenTelemetry TracerProvider when OTEL_EXPORTER_OTLP_ENDPOINT is set.
-// When unset, it installs W3C propagators and returns a no-op shutdown function.
+// Sampling ratio is controlled via OTEL_TRACES_SAMPLER_ARG (0.0–1.0, default 1.0) using
+// ParentBased(TraceIDRatioBased) so high-RPS clusters can cap tracing overhead cleanly.
+// When OTEL_EXPORTER_OTLP_ENDPOINT is unset, it installs W3C propagators and returns a no-op shutdown.
 func Init(ctx context.Context, serviceName string, log *slog.Logger) func(context.Context) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -44,13 +47,16 @@ func Init(ctx context.Context, serviceName string, log *slog.Logger) func(contex
 		semconv.ServiceName(serviceName),
 	)
 
+	ratio := parseSampleRatio(os.Getenv("OTEL_TRACES_SAMPLER_ARG"))
+	sampler := sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))
+
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exp),
 		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSampler(sampler),
 	)
 	otel.SetTracerProvider(tp)
-	log.Info("OpenTelemetry tracing enabled", "service", serviceName, "endpoint", endpoint)
+	log.Info("OpenTelemetry tracing enabled", "service", serviceName, "endpoint", endpoint, "sample_ratio", ratio)
 
 	return func(shutdownCtx context.Context) {
 		c, cancel := context.WithTimeout(context.WithoutCancel(shutdownCtx), 5*time.Second)
@@ -59,4 +65,22 @@ func Init(ctx context.Context, serviceName string, log *slog.Logger) func(contex
 			log.Warn("failed to flush traces on shutdown", "error", err)
 		}
 	}
+}
+
+func parseSampleRatio(raw string) float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 1.0
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 1.0
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
