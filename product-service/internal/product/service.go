@@ -223,31 +223,33 @@ func (s *Service) ListProducts(ctx context.Context, req *productv1.ListProductsR
 			return nil, grpcx.Internal(ctx, s.log, "sql db handle", err)
 		}
 
-		var where []string
-		var args []any
-		where = append(where, "p.deleted_at IS NULL")
-		if query != "" {
-			args = append(args, "%"+escapeLike(query)+"%")
-			where = append(where, fmt.Sprintf("p.name ILIKE $%d", len(args)))
-		}
-		if catID != 0 {
-			args = append(args, catID)
-			where = append(where, fmt.Sprintf("p.category_id = $%d", len(args)))
-		}
-		args = append(args, limit, offset)
-		rawSQL := fmt.Sprintf(`
+		const listSQL = `
 			SELECT p.id, p.name, p.description, p.price_cents,
 			       p.category_id, COALESCE(c.name, ''),
 			       p.rating_count, p.rating_sum,
 			       COUNT(*) OVER() AS total_count
 			FROM products p
 			LEFT JOIN categories c ON c.id = p.category_id
-			WHERE %s
+			WHERE p.deleted_at IS NULL
+			  AND ($1 = '' OR p.name ILIKE $2)
+			  AND ($3 = 0 OR p.category_id = $3)
 			ORDER BY p.id
-			LIMIT $%d OFFSET $%d
-		`, strings.Join(where, " AND "), len(args)-1, len(args))
+			LIMIT $4 OFFSET $5
+		`
+		const countSQL = `
+			SELECT COUNT(*)
+			FROM products p
+			WHERE p.deleted_at IS NULL
+			  AND ($1 = '' OR p.name ILIKE $2)
+			  AND ($3 = 0 OR p.category_id = $3)
+		`
 
-		rows, err := sqlDB.QueryContext(ctx, rawSQL, args...)
+		pattern := ""
+		if query != "" {
+			pattern = "%" + escapeLike(query) + "%"
+		}
+
+		rows, err := sqlDB.QueryContext(ctx, listSQL, query, pattern, catID, limit, offset)
 		if err != nil {
 			return nil, grpcx.Internal(ctx, s.log, "list products", err)
 		}
@@ -277,8 +279,7 @@ func (s *Service) ListProducts(ctx context.Context, req *productv1.ListProductsR
 
 		// When offset > 0 yields 0 rows, fall back to a fast COUNT(*) if needed.
 		if len(out) == 0 && offset > 0 {
-			countSQL := fmt.Sprintf("SELECT COUNT(*) FROM products p WHERE %s", strings.Join(where, " AND "))
-			if err := sqlDB.QueryRowContext(ctx, countSQL, args[:len(args)-2]...).Scan(&total); err != nil {
+			if err := sqlDB.QueryRowContext(ctx, countSQL, query, pattern, catID).Scan(&total); err != nil {
 				return nil, grpcx.Internal(ctx, s.log, "count products", err)
 			}
 		}

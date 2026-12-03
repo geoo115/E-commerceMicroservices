@@ -19,7 +19,6 @@ import (
 	"github.com/geoo115/E-commerceMicroservices/pkg/config"
 	"github.com/geoo115/E-commerceMicroservices/pkg/grpcx"
 	"github.com/geoo115/E-commerceMicroservices/pkg/logger"
-	"github.com/geoo115/E-commerceMicroservices/pkg/tracing"
 	authv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/auth/v1"
 	cartv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/cart/v1"
 	inventoryv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/inventory/v1"
@@ -27,6 +26,7 @@ import (
 	paymentv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/payment/v1"
 	productv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/product/v1"
 	reviewv1 "github.com/geoo115/E-commerceMicroservices/pkg/pb/review/v1"
+	"github.com/geoo115/E-commerceMicroservices/pkg/tracing"
 )
 
 func main() {
