@@ -36,8 +36,10 @@ func NewRouter(h *Handler, log *slog.Logger) *gin.Engine {
 	authn := mw.Authenticate(h.clients.Auth)
 	admin := mw.RequireRole(mw.RoleAdmin)
 	authLimit := mw.NewRateLimiter(20, 10).Middleware()
+	idemp := mw.NewIdempotency().Middleware()
+	cb := mw.NewCircuitBreaker("api-v1", 5, 15*time.Second).Middleware()
 
-	v1 := r.Group("/api/v1")
+	v1 := r.Group("/api/v1", cb)
 
 	auth := v1.Group("/auth", authLimit)
 	auth.POST("/signup", h.Signup)
@@ -78,12 +80,12 @@ func NewRouter(h *Handler, log *slog.Logger) *gin.Engine {
 	cart.POST("/checkout", h.Checkout)
 
 	orders := v1.Group("/orders", authn)
-	orders.POST("", h.CreateOrder)
+	orders.POST("", idemp, h.CreateOrder)
 	orders.GET("", h.ListMyOrders)
 	orders.GET("/:id", h.GetOrder)
 	orders.POST("/:id/cancel", h.CancelOrder)
 	orders.PATCH("/:id/status", admin, h.UpdateOrderStatus)
-	orders.POST("/:id/payment", h.PayOrder)
+	orders.POST("/:id/payment", idemp, h.PayOrder)
 	orders.GET("/:id/payment", h.GetOrderPayment)
 
 	return r
